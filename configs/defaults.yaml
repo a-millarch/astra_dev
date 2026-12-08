@@ -438,3 +438,17 @@ holdout_fraction: 0.2
 holdout_type: temporal  # temporal or random
 holdout_split_date: '2023-06-01'  # Temporal split cutoff: train <= date < test
 seed: 2024
+
+# Historic vs. realtime data comparison (python -m astra.datacheck).
+# Does not affect the data pipeline or its cache.
+data_comparison:
+  min_cell: 5               # minimum distinct patients behind any exported count
+  min_cohort: 20            # refuse to write a profile for a smaller cohort
+  primary_horizon: 72h      # value distributions use rows up to this elapsed time;
+                            # must be a bin_intervals boundary
+  vocab_top_n: 300          # values exported per code column (names the model uses are always kept)
+  thresholds: {}            # overrides for astra.datacheck.compare.DEFAULT_THRESHOLDS, e.g.
+                            #   psi_warn: 0.10
+                            #   psi_severe: 0.25
+                            #   coverage_warn: 0.10
+                            #   coverage_severe: 0.25

@@ -145,6 +145,31 @@ def get_max_days(data_config=None):
     return int(last_end_min / (24 * 60))
 
 
+def get_bin_boundaries_minutes(data_config=None):
+    """Return the finite interval end points of the bin grid, in minutes.
+
+    These are the elapsed-time boundaries at which the bin width changes
+    (e.g. 6h, 12h, 24h, 72h, 14D, 30D). Use them wherever time windows since
+    admission are needed, instead of hardcoding windows.
+
+    Args:
+        data_config: Optional dict with ``'bin_intervals'`` and
+            ``'bin_freq_include'`` keys.  When *None*, reads from
+            the global ``cfg``.
+
+    Returns:
+        list[int]: Sorted boundaries in minutes.
+    """
+    if data_config is not None:
+        intervals = _get_intervals(
+            data_config['bin_intervals'],
+            data_config.get('bin_freq_include'),
+        )
+    else:
+        intervals = _get_intervals_from_cfg()
+    return sorted({end for _, end, _ in intervals if end is not None})
+
+
 def get_total_steps(data_config=None):
     """Compute total number of bin steps from config.
 
