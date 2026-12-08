@@ -17,7 +17,9 @@ import pytest
 
 from astra.datacheck import synthetic as syn
 from astra.datacheck.contract import TABLES, consumed_feature, load_metadata
-from astra.datacheck.loaders import build_realtime_inputs, collect_spark_tables, load_historic
+from astra.datacheck.loaders import (
+    build_realtime_inputs, collect_spark_tables, load_historic, sources_from_mapping,
+)
 from astra.datacheck.profile import classify_values, profile_dataset
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -255,6 +257,10 @@ class TestSparkCollector:
         collected = collect_spark_tables(load, sources)
         assert all(len(collected[name]) == len(tables[name]) for name in tables)
 
+        # a plain list of ASTRA names: the loader is called with each name
+        by_name = collect_spark_tables(lambda t: FakeSparkFrame(tables[t]), list(tables))
+        assert set(by_name) == set(tables) and len(by_name["Labsvar"]) == len(tables["Labsvar"])
+
         some = FakeSparkFrame(tables["PatientInfo"][["CPR_hash"]].head(10))
         subset = collect_spark_tables(load, sources, patients=some)
         assert subset["ADTHaendelser"]["CPR_hash"].nunique() == 10
@@ -265,6 +271,24 @@ class TestSparkCollector:
         profile = profile_dataset(inputs, dc_cfg, "no_procedures")
         assert profile["problems"] == [] and profile["tables"]["Procedurer"] == {"present": False}
         assert profile["cohort"]["funnel"]["seed"] == "first admission in period"
+
+    def test_sources_from_the_mapping_table(self):
+        """The feed's field mapping already says which delivery table is which."""
+        mapping = pd.DataFrame(
+            [("rt_vitals", "pt", "CPR_hash"), ("rt_vitals", "ts", "Registreringstidspunkt"),
+             ("rt_vitals", "name", "Vital_parametre"), ("rt_vitals", "val", "Værdi"),
+             ("rt_ews", "pt", "CPR_hash"), ("rt_ews", "ts", "Målingstidspunkt"),
+             ("rt_ews", "name", "EWS_Måling"), ("rt_ews", "val", "Værdi"),
+             ("rt_icu", "pt", "CPR_hash"), ("rt_icu", "ts", "Målingstidspunkt"),
+             ("rt_icu", "name", "ITAOversigt_Måling"), ("rt_icu", "val", "Værdi"),
+             ("cat.sch.rt_adt", "pt", "CPR_hash"), ("cat.sch.rt_adt", "in", "flyt_ind"),
+             ("cat.sch.rt_adt", "out", "Flyt_ud"), ("rt_other", "pt", "CPR_hash"),
+             ("rt_lab_a", "name", "BestOrd"), ("rt_lab_b", "name", "BestOrd")],
+            columns=["delivery_table", "delivery_field", "astra_field"])
+        assert sources_from_mapping(mapping, schema="cat.sch") == {
+            "VitaleVaerdier": "cat.sch.rt_vitals", "EWS": "cat.sch.rt_ews",
+            "ITAOversigtsrapport": "cat.sch.rt_icu", "ADTHaendelser": "cat.sch.rt_adt"}
+        assert sources_from_mapping(FakeSparkFrame(mapping))["EWS"] == "rt_ews"
 
     def test_sources_are_validated(self):
         with pytest.raises(ValueError, match="ADTHaendelser"):

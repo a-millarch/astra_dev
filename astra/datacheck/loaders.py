@@ -161,6 +161,47 @@ def load_historic(cfg: dict, period: Optional[str] = None, cohort_level: str = "
 # Realtime
 # ============================================================================
 
+def sources_from_mapping(mapping: Any, schema: Optional[str] = None) -> Dict[str, str]:
+    """Work out ``{ASTRA table name: delivery table name}`` from the feed's
+    field-mapping table.
+
+    A delivery table is assigned to the ASTRA table whose own columns (those
+    no other ASTRA table has, e.g. ``Vital_parametre`` or ``BestOrd``) it maps
+    most of. ASTRA tables no delivery table maps to are left out, and are then
+    reported as absent. Print the result and check it before use.
+
+    Args:
+        mapping: the mapping table (Spark or pandas DataFrame) with the
+            columns ``delivery_table`` and ``astra_field``.
+        schema: ``catalog.schema`` put in front of delivery table names that
+            are stored without one.
+    """
+    if hasattr(mapping, "toPandas"):
+        mapping = mapping.select("delivery_table", "astra_field").distinct().toPandas()
+    rows = mapping.dropna(subset=["delivery_table", "astra_field"])
+    fields: Dict[str, set] = {}
+    for table, field in zip(rows["delivery_table"].astype(str).str.strip(),
+                            rows["astra_field"].astype(str).str.strip().str.casefold()):
+        fields.setdefault(table, set()).add(field)
+
+    columns = {name: {c.casefold() for c in spec.required + spec.optional} for name, spec in TABLES.items()}
+    sources: Dict[str, str] = {}
+    for name in TABLES:
+        own = columns[name] - set().union(*(cols for other, cols in columns.items() if other != name))
+        score = {table: len(own & mapped) for table, mapped in fields.items()}
+        best = max(score.values(), default=0)
+        winners = sorted(table for table, n in score.items() if n == best)
+        if best == 0:
+            continue
+        if len(winners) > 1:
+            logger.warning("%s: more than one delivery table fits (%s); left out, add it by hand",
+                           name, ", ".join(winners))
+            continue
+        table = winners[0]
+        sources[name] = f"{schema}.{table}" if schema and "." not in table else table
+    return sources
+
+
 def collect_spark_tables(load_table: Callable[[str], Any], sources: Dict[str, str],
                          patients: Any = None) -> Dict[str, pd.DataFrame]:
     """Collect the trauma patients' rows of each delivery table to pandas.
@@ -177,12 +218,19 @@ def collect_spark_tables(load_table: Callable[[str], Any], sources: Dict[str, st
     Args:
         load_table: ``delivery_table -> Spark DataFrame`` in ASTRA column
             naming (the notebook's ``load_as_astra``).
-        sources: ``{ASTRA table name: delivery table name}``.
+        sources: ``{ASTRA table name: delivery table name}``. A plain list
+            of ASTRA table names is also accepted when ``load_table`` takes
+            those names as they are.
         patients: optional Spark DataFrame with a ``CPR_hash`` column.
 
     Returns:
         ``{ASTRA table name: pandas DataFrame}``.
     """
+    if isinstance(sources, str):
+        raise ValueError("sources must be a dict {ASTRA table name: delivery table name} or a "
+                         "list of ASTRA table names, not a single string.")
+    if not isinstance(sources, dict):
+        sources = {name: name for name in sources}
     unknown = sorted(set(sources) - set(TABLES))
     if unknown:
         raise ValueError(f"Unknown table name(s) {unknown}. Expected a subset of {sorted(TABLES)}.")
