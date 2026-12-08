@@ -70,7 +70,8 @@ DEFAULT_THRESHOLDS = {
 _IF_ABSENT = {
     "PatientInfo": "Fatal per patient: no AGE or SEX.",
     "ADTHaendelser": "Fatal per patient: no trajectory can be built.",
-    "Procedurer": "No trauma cohort: BWST1F trauma calls define the population.",
+    "Procedurer": "Not a model input. The cohort then comes from supplied trauma receptions or, "
+                  "failing that, each patient's first admission in the period (see the cohort table).",
     "VitaleVaerdier": "All vitals channels empty; HEIGHT/WEIGHT missing; no invasive-monitoring events.",
     "Labsvar": "Lab channels (lactate, haemoglobin, base excess, leukocytes, TEG) empty.",
     "Medicin": "All medication channels zero.",
@@ -285,7 +286,11 @@ def _compare_cohort(f: _Findings, ref: dict, cand: dict, th: dict, k: int):
         f.add("warning", "cohort", "", "cohort definition", "level",
               ref["meta"]["cohort_level"], cand["meta"]["cohort_level"], None,
               "the two profiles use different inclusion rules; every other difference "
-              "is confounded by this")
+              "is confounded by this" + (
+                  ". 'first_admission' takes each patient's first admission in the period instead "
+                  "of the admission around the trauma call: supply the trauma receptions to remove "
+                  "this difference" if "first_admission" in (ref["meta"]["cohort_level"],
+                                                             cand["meta"]["cohort_level"]) else ""))
     if ref["meta"]["config"].get("primary_horizon") != cand["meta"]["config"].get("primary_horizon"):
         f.add("warning", "cohort", "", "value horizon", "primary_horizon",
               ref["meta"]["config"].get("primary_horizon"),
@@ -434,7 +439,7 @@ def _compare_table(f: _Findings, name: str, rt: dict, ct: dict, ref: dict, cand:
     if not r_present and not c_present:
         return
     if r_present and not c_present:
-        f.add("severe", "tables", name, "table", "present", True, False, None,
+        f.add(_capped("severe", cap), "tables", name, "table", "present", True, False, None,
               "not delivered in candidate. " + _IF_ABSENT.get(name, ""))
         return
     if c_present and not r_present:

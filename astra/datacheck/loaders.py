@@ -30,6 +30,17 @@ earlier trauma admission of the same patient would otherwise enter the cohort.
 The past data itself is kept (diagnoses, height and weight from before the
 admission are read from it); only the admissions are limited to the period.
 
+Without a ``Procedurer`` table (cohort decided upstream, by what triggers the
+pipeline), leave it out of ``SOURCES`` and say which admissions are the trauma
+admissions, as a pandas DataFrame with one row per trauma reception::
+
+    receptions = <CPR_hash, ServiceDate>          # e.g. the trigger events
+    inputs = build_realtime_inputs(tables, cfg, as_of=..., period=..., receptions=receptions)
+
+Without ``receptions`` too, each patient's first admission starting in
+``period`` is taken. That is an approximation (an unrelated admission earlier
+in the period wins over the trauma admission) and the comparison says so.
+
 Neither path writes row-level data anywhere.
 """
 
@@ -40,23 +51,14 @@ from typing import Any, Callable, Dict, Optional, Tuple
 import pandas as pd
 
 from astra.datacheck.cohort import (
-    DatasetInputs, add_statics, build_realtime_base, window_tables,
+    SEED_FIRST_ADMISSION, SEED_PROCEDURES, DatasetInputs, add_statics, build_realtime_base,
+    parse_period as _parse_period, window_tables,
 )
 from astra.datacheck.contract import DERIVED_CONCEPTS, METADATA_PATH, TABLES, TRAUMA_CALL_CODE, load_metadata
 
 logger = logging.getLogger(__name__)
 
 COHORT_LEVELS = ("matched", "included")
-
-
-def _parse_period(period: Optional[str]) -> Optional[Tuple[pd.Timestamp, pd.Timestamp]]:
-    """``"2023-01:2023-12"`` → (first day of 2023-01, first day of 2024-01)."""
-    if not period:
-        return None
-    first, _, last = period.partition(":")
-    lo = pd.Period(first, freq="M").to_timestamp()
-    hi = (pd.Period(last or first, freq="M") + 1).to_timestamp()
-    return lo, hi
 
 
 def _restrict_period(base: pd.DataFrame, period: Optional[str]) -> pd.DataFrame:
@@ -94,7 +96,8 @@ def load_historic(cfg: dict, period: Optional[str] = None, cohort_level: str = "
         raise ValueError(f"cohort_level must be one of {COHORT_LEVELS}")
     metadata = load_metadata(metadata_path)
     base = get_base_df(cfg["base_df_path"])
-    funnel = {"matched": int(len(base)), "matched_patients": int(base["CPR_hash"].nunique())}
+    funnel = {"seed": SEED_PROCEDURES, "matched": int(len(base)),
+              "matched_patients": int(base["CPR_hash"].nunique())}
     population_path = cfg.get("population_file_path")
     if population_path and os.path.isfile(population_path):
         seed = pd.read_csv(population_path, index_col=0)
@@ -158,38 +161,49 @@ def load_historic(cfg: dict, period: Optional[str] = None, cohort_level: str = "
 # Realtime
 # ============================================================================
 
-def collect_spark_tables(load_table: Callable[[str], Any], sources: Dict[str, str]) -> Dict[str, pd.DataFrame]:
+def collect_spark_tables(load_table: Callable[[str], Any], sources: Dict[str, str],
+                         patients: Any = None) -> Dict[str, pd.DataFrame]:
     """Collect the trauma patients' rows of each delivery table to pandas.
 
     Uses only DataFrame method calls with string arguments, so this module
-    does not import pyspark. Each table is reduced to patients with a trauma
-    call (``ProcedureCode = 'BWST1F'``) *before* ``toPandas()``, so only the
-    cohort's rows leave Spark.
+    does not import pyspark. Which rows leave Spark:
+
+    - with ``"Procedurer"`` in ``sources``: patients with a trauma call
+      (``ProcedureCode = 'BWST1F'``);
+    - else with ``patients``: the patients in that Spark DataFrame;
+    - else every row. Meant for a feed that already holds trauma patients
+      only (the cohort is decided upstream, by what triggers the pipeline).
 
     Args:
         load_table: ``delivery_table -> Spark DataFrame`` in ASTRA column
             naming (the notebook's ``load_as_astra``).
-        sources: ``{ASTRA table name: delivery table name}``. Must include
-            ``"Procedurer"``.
+        sources: ``{ASTRA table name: delivery table name}``.
+        patients: optional Spark DataFrame with a ``CPR_hash`` column.
 
     Returns:
         ``{ASTRA table name: pandas DataFrame}``.
     """
-    if "Procedurer" not in sources:
-        raise ValueError(
-            f"sources must include 'Procedurer': {TRAUMA_CALL_CODE} trauma calls define the cohort."
-        )
     unknown = sorted(set(sources) - set(TABLES))
     if unknown:
         raise ValueError(f"Unknown table name(s) {unknown}. Expected a subset of {sorted(TABLES)}.")
+    if "ADTHaendelser" not in sources:
+        raise ValueError("sources must include 'ADTHaendelser': admissions are built from it.")
 
-    procedures = load_table(sources["Procedurer"])
-    cohort = (procedures.filter(f"ProcedureCode = '{TRAUMA_CALL_CODE}'")
-              .select("CPR_hash").distinct())
+    procedures = load_table(sources["Procedurer"]) if "Procedurer" in sources else None
+    if procedures is not None:
+        cohort = (procedures.filter(f"ProcedureCode = '{TRAUMA_CALL_CODE}'")
+                  .select("CPR_hash").distinct())
+    elif patients is not None:
+        cohort = patients.select("CPR_hash").distinct()
+    else:
+        cohort = None
+        logger.info("No 'Procedurer' table and no patient list: collecting every row of each table")
     tables = {}
     for name, delivery_table in sources.items():
         sdf = procedures if name == "Procedurer" else load_table(delivery_table)
-        tables[name] = sdf.join(cohort, "CPR_hash", "left_semi").toPandas()
+        if cohort is not None:
+            sdf = sdf.join(cohort, "CPR_hash", "left_semi")
+        tables[name] = sdf.toPandas()
         logger.info("Collected %s: %d rows", name, len(tables[name]))
     return tables
 
@@ -199,13 +213,16 @@ def build_realtime_inputs(tables: Dict[str, pd.DataFrame], cfg: dict, as_of=None
                           metadata: Optional[Dict[str, dict]] = None,
                           metadata_path: str = METADATA_PATH,
                           extra_meta: Optional[dict] = None,
-                          side: str = "realtime") -> DatasetInputs:
-    """Inputs from raw pandas tables of a broader population.
+                          side: str = "realtime", receptions=None) -> DatasetInputs:
+    """Inputs from raw pandas tables.
 
-    Derives the trauma cohort (``BWST1F`` call matched to an admission) with
-    the batch functions, then limits every table to the admission window.
-    The clinical-notes exclusion is not applied: the cohort level is
-    ``"matched"``.
+    Derives the trauma cohort with the batch functions, then limits every
+    table to the admission window. The admissions are found from
+    ``receptions`` if given, else from ``BWST1F`` calls in ``Procedurer``
+    (both: cohort level ``"matched"``), else as each patient's first
+    admission starting in ``period`` (cohort level ``"first_admission"``; see
+    :func:`astra.datacheck.cohort.build_realtime_base`). The clinical-notes
+    exclusion is not applied.
 
     Args:
         tables: ``{table name: DataFrame}`` in ASTRA naming, e.g. from
@@ -221,10 +238,18 @@ def build_realtime_inputs(tables: Dict[str, pd.DataFrame], cfg: dict, as_of=None
         extra_meta: free-form facts recorded in the profile's ``meta``
             (for example the Spark session time zone).
         side: label for where the data comes from, shown in reports.
+        receptions: DataFrame with ``CPR_hash`` and ``ServiceDate``, one row
+            per trauma reception (for example the events that trigger the
+            realtime pipeline). Use it when ``Procedurer`` is not delivered.
     """
     if metadata is None:
         metadata = load_metadata(metadata_path)
-    base, funnel = build_realtime_base(tables, cfg, as_of=as_of)
+    base, funnel = build_realtime_base(tables, cfg, as_of=as_of, receptions=receptions, period=period)
+    first_admission = funnel.get("seed") == SEED_FIRST_ADMISSION
+    if first_admission:
+        logger.warning("No 'Procedurer' table and no receptions: the cohort is each patient's first "
+                       "admission starting in %s. Pass `receptions` for the exact trauma admissions.",
+                       period)
     n_matched = len(base)
     base = _restrict_period(base, period)
     if period:
@@ -245,8 +270,8 @@ def build_realtime_inputs(tables: Dict[str, pd.DataFrame], cfg: dict, as_of=None
 
     return DatasetInputs(
         base=base, windowed=windowed, metadata=metadata, funnel=funnel,
-        side=side, cohort_level="matched", full=full, derived={},
-        unwindowed=unwindowed, pre_window=pre_window,
+        side=side, cohort_level="first_admission" if first_admission else "matched",
+        full=full, derived={}, unwindowed=unwindowed, pre_window=pre_window,
         as_of=None if as_of is None else pd.Timestamp(as_of),
         extra_meta=dict(extra_meta or {}),
     )

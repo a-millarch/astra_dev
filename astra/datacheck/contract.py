@@ -27,6 +27,7 @@ from astra.data.mappings import (
 
 TRAUMA_CALL_CODE = "BWST1F"          # astra.data.build_patient_info.define_historic_population
 METADATA_PATH = "data/external/metadata.csv"
+_REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
 @dataclass(frozen=True)
@@ -56,7 +57,8 @@ TABLES: Dict[str, TableSpec] = {t.name: t for t in [
     TableSpec(
         "Procedurer", ("CPR_hash", "ServiceDatetime", "ProcedureCode"),
         vocab_cols=("ProcedureCode",), model_input=False,
-        if_absent=f"No trauma cohort: {TRAUMA_CALL_CODE} trauma calls define the population.",
+        if_absent=f"{TRAUMA_CALL_CODE} trauma calls cannot define the cohort; trauma receptions "
+                  "must be supplied, or each patient's first admission in the period is used.",
     ),
     TableSpec(
         "VitaleVaerdier", ("CPR_hash", "Registreringstidspunkt", "Vital_parametre", "Værdi"),
@@ -116,13 +118,21 @@ DERIVED_CONCEPTS = {
 # ============================================================================
 
 def load_metadata(path: str = METADATA_PATH) -> Dict[str, dict]:
-    """Timestamp column and window offset per table: ``{name: {"dt_col", "offset"}}``."""
+    """Timestamp column and window offset per table: ``{name: {"dt_col", "offset"}}``.
+
+    A relative ``path`` is looked up in the working directory first and then
+    in the repository root (a notebook's working directory is rarely the
+    repository root).
+    """
     p = Path(path)
+    if not p.is_file() and not p.is_absolute() and (_REPO_ROOT / p).is_file():
+        p = _REPO_ROOT / p
     if not p.is_file():
         raise FileNotFoundError(
-            f"{path} not found. It defines each table's timestamp column and "
-            "window offset and is not tracked in git — copy it into this "
-            "environment (it ships with the handoff bundle)."
+            f"{path} not found in the working directory ({Path.cwd()}) or in {_REPO_ROOT}. "
+            "It defines each table's timestamp column and window offset and is not "
+            "tracked in git — copy it into this environment (it ships with the "
+            "handoff bundle)."
         )
     meta = pd.read_csv(p)
     return {

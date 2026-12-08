@@ -89,6 +89,40 @@ class TestRealtimeBase:
         with pytest.raises(ValueError, match="Procedurer"):
             co.build_realtime_base(tables, dc_cfg)
 
+    def test_receptions_replace_the_procedure_table(self, dc_cfg):
+        """A feed without Procedurer: the trauma receptions are given directly."""
+        tables = syn.make_raw_tables(80, 40, seed=3)
+        expected, _ = co.build_realtime_base(tables, dc_cfg)
+        receptions = co.trauma_calls(tables["Procedurer"])
+        base, funnel = co.build_realtime_base(syn.drop_table(tables, "Procedurer"), dc_cfg,
+                                              receptions=receptions)
+        assert funnel["seed"] == co.SEED_RECEPTIONS and funnel["trauma_calls"] == 80
+        cols = ["CPR_hash", "start", "end", "AGE", "FIRST_HOSPITAL"]
+        pd.testing.assert_frame_equal(base[cols], expected[cols])
+        with pytest.raises(ValueError, match="ServiceDate"):
+            co.build_realtime_base(tables, dc_cfg, receptions=receptions.rename(columns={"ServiceDate": "t"}))
+
+    def test_first_admission_in_period_without_any_seed(self, dc_cfg):
+        """Neither Procedurer nor receptions: each patient's first admission
+        starting in the period, for a feed that holds trauma patients only."""
+        full = syn.make_raw_tables(80, 0, seed=3)
+        expected, _ = co.build_realtime_base(full, dc_cfg)
+        tables = syn.drop_table(full, "Procedurer")
+        adt = tables["ADTHaendelser"]
+        patient = adt["CPR_hash"].iloc[0]
+        past = pd.DataFrame([{"CPR_hash": patient, "ADT_haendelse": "Indlæggelse",
+                              "Flyt_ind": "2025-03-01 10:00:00", "Flyt_ud": "2025-03-03 10:00:00",
+                              "Afsnit": "HGH AKUTMODTAGELSE"}])
+        tables["ADTHaendelser"] = pd.concat([past, adt], ignore_index=True)     # past data of the patient
+
+        base, funnel = co.build_realtime_base(tables, dc_cfg, period="2030-01:2030-12")
+        assert funnel["seed"] == co.SEED_FIRST_ADMISSION and "trauma_calls" not in funnel
+        assert funnel["feed_patients"] == 80 and len(base) == 80
+        b = base.set_index("CPR_hash").sort_index()
+        e = expected.set_index("CPR_hash").sort_index()
+        pd.testing.assert_series_equal(b["start"], e["start"])
+        pd.testing.assert_series_equal(b["end"], e["end"])
+
     def test_matches_batch_create_base_df(self, dc_cfg, tmp_path, monkeypatch):
         """Central assumption: the realtime path selects the same admissions,
         with the same windows and statics, as the batch pipeline."""

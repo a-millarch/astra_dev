@@ -156,6 +156,44 @@ def prepare_adt(adt: pd.DataFrame, as_of=None) -> Tuple[pd.DataFrame, dict]:
     return adt, stats
 
 
+SEED_PROCEDURES = f"Procedurer {TRAUMA_CALL_CODE}"
+SEED_RECEPTIONS = "provided trauma receptions"
+SEED_FIRST_ADMISSION = "first admission in period"
+
+
+def parse_period(period: Optional[str]) -> Optional[Tuple[pd.Timestamp, pd.Timestamp]]:
+    """``"2023-01:2023-12"`` → (first day of 2023-01, first day of 2024-01)."""
+    if not period:
+        return None
+    first, _, last = period.partition(":")
+    lo = pd.Period(first, freq="M").to_timestamp()
+    hi = (pd.Period(last or first, freq="M") + 1).to_timestamp()
+    return lo, hi
+
+
+def reception_seed(receptions) -> pd.DataFrame:
+    """Population seed ``(CPR_hash, ServiceDate)`` from a list of trauma
+    receptions (for example the events that trigger the realtime pipeline).
+
+    Accepts a pandas DataFrame, or anything with ``toPandas()``, holding
+    ``CPR_hash`` and the reception time in ``ServiceDate`` or
+    ``ServiceDatetime``.
+    """
+    if hasattr(receptions, "toPandas"):
+        receptions = receptions.toPandas()
+    date_col = next((c for c in ("ServiceDate", "ServiceDatetime") if c in receptions.columns), None)
+    if date_col is None or "CPR_hash" not in receptions.columns:
+        raise ValueError(
+            "receptions must have the columns 'CPR_hash' and 'ServiceDate' (time of the trauma "
+            f"reception); got {list(receptions.columns)}."
+        )
+    seed = pd.DataFrame({
+        "CPR_hash": receptions["CPR_hash"].astype(str).to_numpy(),
+        "ServiceDate": to_naive_datetime(receptions[date_col]).to_numpy(),
+    })
+    return seed.dropna(subset=["ServiceDate"]).drop_duplicates().reset_index(drop=True)
+
+
 def trauma_calls(procedures: pd.DataFrame) -> pd.DataFrame:
     """Population seed ``(CPR_hash, ServiceDate)``: one row per trauma call,
     as in ``define_historic_population``."""
@@ -224,56 +262,94 @@ def add_statics(base: pd.DataFrame, as_of=None) -> pd.DataFrame:
     return base
 
 
-def build_realtime_base(tables: Dict[str, pd.DataFrame], cfg: dict,
-                        as_of=None) -> Tuple[pd.DataFrame, dict]:
-    """Derive the trauma cohort from raw tables of a broader population.
+def build_realtime_base(tables: Dict[str, pd.DataFrame], cfg: dict, as_of=None,
+                        receptions=None, period: Optional[str] = None) -> Tuple[pd.DataFrame, dict]:
+    """Derive the trauma cohort from raw tables.
 
-    Applies the historic rule "trauma call (``BWST1F``) matched to an
-    admission" with the batch functions, then adds the statics the model uses.
+    The admissions come from one of three seeds, in this order:
+
+    1. ``receptions`` — a list of trauma receptions (patient and time), each
+       matched to the admission around it;
+    2. ``Procedurer`` — the historic rule, ``BWST1F`` trauma call matched to
+       an admission;
+    3. neither — each patient's first admission that starts in ``period``.
+       Only right for a feed that holds trauma patients and nobody else, and
+       an approximation even then (an unrelated admission earlier in the
+       period is taken instead of the trauma admission).
+
+    The statics the model uses are then added with the batch functions.
 
     Args:
-        tables: raw tables in ASTRA naming. ``Procedurer`` and
-            ``ADTHaendelser`` are required; ``PatientInfo`` and
-            ``VitaleVaerdier`` are used when present.
+        tables: raw tables in ASTRA naming. ``ADTHaendelser`` is required;
+            ``Procedurer``, ``PatientInfo`` and ``VitaleVaerdier`` are used
+            when present.
         as_of: extraction time of the data (closes ongoing admissions).
+        receptions: DataFrame with ``CPR_hash`` and ``ServiceDate``.
+        period: ``"YYYY-MM:YYYY-MM"``; required for the third seed.
 
     Returns:
-        ``(base, funnel)``.
+        ``(base, funnel)``; ``funnel["seed"]`` names the seed used.
     """
     import astra.data.build_patient_info as bpi
     from astra.utils import create_enumerated_id
 
-    for required in ("Procedurer", "ADTHaendelser"):
-        if required not in tables:
-            raise ValueError(
-                f"'{required}' is required to build the cohort: "
-                f"{TABLES[required].if_absent}"
-            )
-
-    seed = trauma_calls(tables["Procedurer"])
-    funnel = {
-        "trauma_calls": int(len(seed)),
-        "trauma_call_patients": int(seed["CPR_hash"].nunique()),
-    }
-    if seed.empty:
+    if "ADTHaendelser" not in tables:
         raise ValueError(
-            f"No rows with ProcedureCode == '{TRAUMA_CALL_CODE}' in Procedurer; "
-            "the trauma cohort cannot be derived."
+            f"'ADTHaendelser' is required to build the cohort: {TABLES['ADTHaendelser'].if_absent}"
         )
+
+    if receptions is not None:
+        seed, source = reception_seed(receptions), SEED_RECEPTIONS
+    elif "Procedurer" in tables:
+        seed, source = trauma_calls(tables["Procedurer"]), SEED_PROCEDURES
+    else:
+        seed, source = None, SEED_FIRST_ADMISSION
+    funnel = {"seed": source}
+    if seed is not None:
+        funnel["trauma_calls"] = int(len(seed))
+        funnel["trauma_call_patients"] = int(seed["CPR_hash"].nunique())
+        if seed.empty:
+            raise ValueError(
+                "No trauma reception with a patient and a time was given; the cohort cannot be derived."
+                if source == SEED_RECEPTIONS else
+                f"No rows with ProcedureCode == '{TRAUMA_CALL_CODE}' in Procedurer; "
+                "the trauma cohort cannot be derived."
+            )
 
     adt, adt_stats = prepare_adt(tables["ADTHaendelser"], as_of)
     as_of = adt_stats.pop("as_of")
     funnel.update(adt_stats)
-    adt = adt[adt["CPR_hash"].isin(set(seed["CPR_hash"]))].reset_index(drop=True)
 
-    trajectories = bpi.build_trajectories(adt)
-    matched = bpi.match_population_to_trajectories(trajectories, seed)
-    if matched.empty:
-        raise ValueError(
-            "No trauma call could be matched to an admission (service date "
-            "within one day of a trajectory). Check ADT_haendelse values and "
-            "timestamp columns."
-        )
+    if seed is not None:
+        adt = adt[adt["CPR_hash"].isin(set(seed["CPR_hash"]))].reset_index(drop=True)
+        trajectories = bpi.build_trajectories(adt)
+        matched = bpi.match_population_to_trajectories(trajectories, seed)
+        if matched.empty:
+            raise ValueError(
+                "No trauma reception could be matched to an admission (time within one day "
+                "of a trajectory). Check ADT_haendelse values and timestamp columns."
+            )
+    else:
+        bounds = parse_period(period)
+        if bounds is None:
+            raise ValueError(
+                "The cohort needs one of: a 'Procedurer' table (BWST1F trauma calls), "
+                "`receptions` (patient and time of each trauma reception), or `period` — with "
+                "`period` alone, each patient's first admission starting in it is taken, which "
+                "is only right for a feed that holds trauma patients and nobody else."
+            )
+        adt = adt.reset_index(drop=True)
+        trajectories = bpi.build_trajectories(adt)
+        in_period = trajectories[(trajectories["start"] >= bounds[0]) & (trajectories["start"] < bounds[1])]
+        first = in_period.sort_values(["CPR_hash", "start"]).drop_duplicates("CPR_hash")
+        funnel["feed_patients"] = int(trajectories["CPR_hash"].nunique())
+        funnel["patients_with_later_admissions_in_period"] = int(
+            (in_period.groupby("CPR_hash").size() > 1).sum())
+        if first.empty:
+            raise ValueError(f"No admission starts in the period {period}.")
+        # same columns as match_population_to_trajectories
+        matched = (first[["CPR_hash", "trajectory"]].assign(ServiceDate=first["start"].to_numpy())
+                   .merge(trajectories, on=["CPR_hash", "trajectory"], how="left"))
     merged = bpi.add_first_contacts(matched, adt)
     merged = bpi.add_first_hospital(merged)
 

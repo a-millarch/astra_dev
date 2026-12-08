@@ -9,6 +9,7 @@ the code can run in Databricks at all.
 import os
 import subprocess
 import sys
+import textwrap
 from pathlib import Path
 
 import pandas as pd
@@ -163,7 +164,40 @@ class TestHistoricLoader:
     def test_missing_metadata_is_explained(self, dc_cfg, tmp_path, monkeypatch):
         monkeypatch.chdir(tmp_path)
         with pytest.raises(FileNotFoundError, match="not tracked in git"):
-            load_metadata()
+            load_metadata("data/external/no_such_metadata.csv")
+
+    def test_metadata_is_found_in_the_repository_when_cwd_is_elsewhere(self, tmp_path, monkeypatch):
+        """A notebook next to the cloned repository has another working directory."""
+        import astra.datacheck.contract as contract
+        repo = tmp_path / "repo"
+        (repo / "data" / "external").mkdir(parents=True)
+        pd.DataFrame([{"filename": "Labsvar", "dt_colname": "Prøvetagningstidspunkt", "ts_offset": 0}]
+                     ).to_csv(repo / "data" / "external" / "metadata.csv", index=False)
+        monkeypatch.setattr(contract, "_REPO_ROOT", repo)
+        (tmp_path / "elsewhere").mkdir()
+        monkeypatch.chdir(tmp_path / "elsewhere")
+        assert load_metadata() == {"Labsvar": {"dt_col": "Prøvetagningstidspunkt", "offset": 0}}
+
+    def test_repository_folder_named_astra_gives_a_clear_error(self, tmp_path):
+        """A clone named `astra` beside the notebook: `import astra` finds the
+        repository folder first, and `astra.data` would be its data folder."""
+        (tmp_path / "astra" / "data" / "external").mkdir(parents=True)     # the "clone": no __init__.py
+        script = tmp_path / "check.py"
+        script.write_text(textwrap.dedent("""
+            import importlib.util
+            import astra
+            assert astra.__file__ is None                      # the folder, not the package
+            pkg = {pkg!r}
+            spec = importlib.util.spec_from_file_location(
+                "astra.datacheck", pkg + "/__init__.py", submodule_search_locations=[pkg])
+            try:
+                spec.loader.exec_module(importlib.util.module_from_spec(spec))
+            except ImportError as exc:
+                print("GUARD", exc)
+        """).format(pkg=str(REPO_ROOT / "astra" / "datacheck")), encoding="utf-8")
+        out = subprocess.run([sys.executable, str(script)], cwd=tmp_path, capture_output=True, text=True,
+                             env={**os.environ, "PYTHONPATH": ""})
+        assert "GUARD" in out.stdout and "sys.path.insert" in out.stdout, out.stdout + out.stderr[-600:]
 
 
 class FakeSparkFrame:
@@ -210,8 +244,30 @@ class TestSparkCollector:
         inputs = build_realtime_inputs(collected, dc_cfg, metadata=syn.SYNTHETIC_METADATA)
         assert len(inputs.base) == 50
 
+    def test_feed_without_procedure_table(self, dc_cfg):
+        """Cohort decided upstream: every row is collected, or the rows of a
+        given patient list; the profile is then built on first admissions."""
+        tables = syn.drop_table(syn.make_raw_tables(50, 0, seed=10), "Procedurer")
+        sources = {name: f"catalog.schema.{name.lower()}" for name in tables}
+        by_delivery_name = {v: tables[k] for k, v in sources.items()}
+        load = lambda t: FakeSparkFrame(by_delivery_name[t])
+
+        collected = collect_spark_tables(load, sources)
+        assert all(len(collected[name]) == len(tables[name]) for name in tables)
+
+        some = FakeSparkFrame(tables["PatientInfo"][["CPR_hash"]].head(10))
+        subset = collect_spark_tables(load, sources, patients=some)
+        assert subset["ADTHaendelser"]["CPR_hash"].nunique() == 10
+
+        inputs = build_realtime_inputs(collected, dc_cfg, metadata=syn.SYNTHETIC_METADATA,
+                                       period="2030-01:2030-12")
+        assert inputs.cohort_level == "first_admission" and len(inputs.base) == 50
+        profile = profile_dataset(inputs, dc_cfg, "no_procedures")
+        assert profile["problems"] == [] and profile["tables"]["Procedurer"] == {"present": False}
+        assert profile["cohort"]["funnel"]["seed"] == "first admission in period"
+
     def test_sources_are_validated(self):
-        with pytest.raises(ValueError, match="Procedurer"):
+        with pytest.raises(ValueError, match="ADTHaendelser"):
             collect_spark_tables(lambda t: None, {"Labsvar": "x"})
         with pytest.raises(ValueError, match="Vitals"):
             collect_spark_tables(lambda t: None, {"Procedurer": "p", "Vitals": "v"})

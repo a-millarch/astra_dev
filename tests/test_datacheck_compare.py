@@ -127,6 +127,18 @@ class TestDetection:
         assert open_rows["candidate"].iloc[0] > 0
         assert _flagged(f, section="features", metric="psi").empty
 
+    def test_feed_without_procedure_table(self, dc_reference, dc_profile):
+        """Procedurer is not a model input: its absence is recorded, and the
+        only flag is that the cohort was built by another rule."""
+        tables = syn.drop_table(syn.make_raw_tables(300, 0, seed=12, days=180), "Procedurer")
+        profile, _ = dc_profile(tables, "no_procedures", period="2030-01:2030-12")
+        f = compare_profiles(dc_reference, profile)
+        table = f[(f["section"] == "tables") & (f["table"] == "Procedurer")]
+        assert list(table["flag"]) == ["info"]
+        flagged = _flagged(f)
+        assert list(flagged["item"]) == ["cohort definition"], flagged[["flag", "section", "item"]].to_string()
+        assert "first admission" in flagged["note"].iloc[0]
+
     def test_thinned_candidate_is_insufficient_not_flagged(self, dc_reference, dc_profile):
         """With very few candidate patients nothing can be concluded."""
         profile, _ = dc_profile(syn.make_raw_tables(25, 5, seed=21, days=60), "tiny")
