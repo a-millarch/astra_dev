@@ -149,7 +149,8 @@ def profile_cohort(inputs: DatasetInputs, cfg: dict, settings: dict) -> dict:
     out = {
         "n": n,
         "n_patients": int(base["CPR_hash"].nunique()),
-        "funnel": {key: (val if not isinstance(val, pd.Timestamp) else val.strftime("%Y-%m"))
+        "funnel": {key: (val.strftime("%Y-%m") if isinstance(val, pd.Timestamp)
+                         else safe_count(val, k) if isinstance(val, (int, np.integer)) else val)
                    for key, val in inputs.funnel.items()},
     }
 

@@ -21,7 +21,7 @@ import numpy as np
 import pandas as pd
 
 from astra.datacheck import sketch
-from astra.datacheck.compare import FLAG_ORDER, summarise
+from astra.datacheck.compare import FLAG_ORDER, period_gap_months, summarise
 
 logger = logging.getLogger(__name__)
 
@@ -191,11 +191,24 @@ produce from them (this is what the model sees); `derived` covers concepts witho
 `psi` rows: the *reference* and *candidate* columns hold the medians and *difference* holds the
 population stability index on shared bins (0.10 and 0.25 are the conventional thresholds).
 `share` rows hold proportions of admissions; *difference* is candidate minus reference.
+
+*Latest context* (only with context profiles) is the item's value in the most recent context
+profile, named in the Cohort table. Read it beside *Candidate*: if the two agree, the change
+was already there at the end of the reference period; if *Latest context* agrees with
+*Reference* instead, the change is newer than the reference data or comes from the feed.
 """
 
 _LIMITS = """\
 ## Limits of this comparison
 
+- When the two periods do not overlap, a difference can be a curation difference or a real
+  change over time (new analysers and codes, renamed wards, changed practice). Both matter to
+  the model, but they call for different fixes, and this comparison cannot separate them.
+  Use the most recent reference year as context, and for names and codes ask the data owners.
+- Some inputs are read from before the admission: diagnoses (comorbidity score), height and
+  weight. They are comparable only if both datasets hold their patients' past data. A lower
+  share with a diagnosis noted before admission, or more missing height and weight, in the
+  candidate means its past data is incomplete.
 - The cohort is derived from the tables under test. If trauma calls are coded later in the
   candidate feed than in the final reference dump, the cohorts differ; check the funnel first.
 - The reference is a final state, the candidate may be a snapshot with ongoing stays. Coverage
@@ -232,6 +245,12 @@ def write_report(findings: pd.DataFrame, reference: dict, candidate: dict, out_d
         f"- Reference: {_describe(reference)}",
         f"- Candidate: {_describe(candidate)}",
         f"- Value distributions cover the first {horizon} after admission.",
+    ]
+    gap = period_gap_months(reference, candidate)
+    if gap:
+        lines.append(f"- The two periods do not overlap ({gap} months apart). Differences below "
+                     "mix curation differences with real change over time; see the limits at the end.")
+    lines += [
         "",
         "## Summary",
         "",
@@ -253,9 +272,12 @@ def write_report(findings: pd.DataFrame, reference: dict, candidate: dict, out_d
         if part.empty:
             lines.append("None.")
         else:
-            lines.append(_md_table(
-                part, ["section", "where", "metric", "reference", "candidate", "difference", "note", "plot"],
-                ["Section", "Where", "Metric", "Reference", "Candidate", "Difference", "Note", "Plot"]))
+            cols = ["section", "where", "metric", "reference", "candidate", "difference", "note", "plot"]
+            heads = ["Section", "Where", "Metric", "Reference", "Candidate", "Difference", "Note", "Plot"]
+            if "context_latest" in part.columns:
+                cols.insert(5, "context_latest")
+                heads.insert(5, "Latest context")
+            lines.append(_md_table(part, cols, heads))
 
     part = display[display["flag"] == "inconclusive"]
     if not part.empty:

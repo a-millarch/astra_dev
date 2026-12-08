@@ -6,6 +6,9 @@ curation difference a realtime feed could introduce produce its finding
 without lighting up unrelated tables?
 """
 
+import copy
+
+import numpy as np
 import pandas as pd
 import pytest
 
@@ -132,6 +135,32 @@ class TestDetection:
         assert (f["flag"] == "insufficient").sum() > 20
 
 
+class TestDifferentPeriods:
+    def test_non_overlapping_periods_are_stated_not_flagged(self, dc_reference, dc_profile, tmp_path):
+        tables = syn.make_raw_tables(300, 60, seed=12, start="2033-02-01", days=180)
+        candidate, _ = dc_profile(tables, "later")
+        f = compare_profiles(dc_reference, candidate)
+        gap = f[f["item"] == "time between the two periods"]
+        assert len(gap) == 1 and gap["flag"].iloc[0] == "info" and gap["difference"].iloc[0] >= 12
+        assert _flagged(f).empty, _flagged(f)[["flag", "section", "table", "item", "metric"]].to_string()
+        text = write_report(f, dc_reference, candidate, tmp_path / "out", plots=False)["report"].read_text(
+            encoding="utf-8")
+        assert "do not overlap" in text
+
+    def test_overlapping_periods_add_no_row(self, compare_to_reference, dc_candidate_tables):
+        f = compare_to_reference(dc_candidate_tables)
+        assert f[f["item"] == "time between the two periods"].empty
+
+    def test_partial_edge_months_do_not_lower_the_monthly_rate(self, dc_reference):
+        short = copy.deepcopy(dc_reference)
+        full = float(np.mean(list(dc_reference["cohort"]["per_month"].values())[1:-1]))
+        short["cohort"]["per_month"] = {"2030-01": 6, "2030-02": round(full), "2030-03": round(full),
+                                        "2030-04": 7}
+        f = compare_profiles(dc_reference, short)
+        row = f[(f["section"] == "cohort") & (f["item"] == "admissions per month")]
+        assert row["flag"].iloc[0] == "ok" and row["difference"].iloc[0] == pytest.approx(1.0, abs=0.05)
+
+
 class TestContextAndThresholds:
     def test_context_profile_downgrades_differences_within_its_range(self, dc_reference, dc_profile,
                                                                       dc_candidate_tables):
@@ -144,6 +173,22 @@ class TestContextAndThresholds:
         n_before = len(plain[plain["flag"].isin(["severe", "warning"]) & plain["difference"].notna()])
         assert n_before > 0
         assert (with_context["flag"] == "within_range").sum() == n_before
+
+    def test_latest_context_profile_is_shown_beside_the_candidate(self, dc_reference, dc_profile,
+                                                                  dc_candidate_tables):
+        """With periods years apart, the latest historic year shows whether a
+        difference was already there when the reference data ended."""
+        candidate, _ = dc_profile(dc_candidate_tables, "cand")
+        older, _ = dc_profile(syn.make_raw_tables(200, 0, seed=31, start="2029-01-01", days=120), "ctx_2029")
+        newer_tables = syn.rename_value(syn.make_raw_tables(200, 0, seed=32, start="2031-08-01", days=120),
+                                        "VitaleVaerdier", "Vital_parametre", "Puls", "Pulse")
+        newer, _ = dc_profile(newer_tables, "ctx_2031")
+        f = compare_profiles(dc_reference, candidate, context=[newer, older])
+        described = f[f["item"] == "context profiles"]
+        assert described["candidate"].iloc[0] == 2 and "ctx_2031" in described["note"].iloc[0]
+        puls = f[(f["section"] == "vocabulary") & f["item"].str.contains("Puls -> HR", regex=False)
+                 & (f["metric"] == "patient share")]
+        assert puls["candidate"].iloc[0] > 0.9 and puls["context_latest"].iloc[0] == 0.0
 
     def test_unknown_threshold_is_rejected(self):
         with pytest.raises(ValueError, match="psi_sever"):

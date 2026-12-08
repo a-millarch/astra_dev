@@ -8,6 +8,12 @@ Usage::
     # Anywhere, on two profile files:
     python -m astra.datacheck compare --reference historic.json --candidate realtime.json
 
+    # When the two periods do not overlap, add the yearly profiles: the report
+    # then shows each item's value in the latest historic year beside the
+    # realtime value, which separates old changes from new ones.
+    python -m astra.datacheck compare --reference historic.json --candidate realtime.json \
+        --context "historic_20*.json"
+
     # Without any patient data, to check the installation:
     python -m astra.datacheck self-test
 

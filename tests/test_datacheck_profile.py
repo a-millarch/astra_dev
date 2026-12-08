@@ -91,6 +91,36 @@ class TestProfile:
         assert profile["tables"]["Labsvar"]["present"] and "features" in profile["features"]["Labsvar"]
 
 
+class TestRealtimePeriod:
+    def test_earlier_admissions_stay_out_but_history_is_kept(self, dc_cfg):
+        """A feed with its patients' past data also holds their earlier trauma
+        admissions; `period` keeps the cohort to the months under test."""
+        tables = syn.make_raw_tables(200, 20, seed=13, start="2028-01-01", days=700)
+        everything = build_realtime_inputs(tables, dc_cfg, metadata=syn.SYNTHETIC_METADATA)
+        recent = build_realtime_inputs(tables, dc_cfg, metadata=syn.SYNTHETIC_METADATA,
+                                       period="2029-07:2029-12")
+        assert len(everything.base) == 200 and "outside_period" not in everything.funnel
+        assert 0 < len(recent.base) < 200
+        assert recent.funnel["in_period"] == len(recent.base)
+        assert recent.funnel["outside_period"] == 200 - len(recent.base)
+        assert (pd.to_datetime(recent.base["start"]) >= "2029-07-01").all()
+        assert set(recent.table("Labsvar")["PID"]) <= set(recent.base["PID"])
+        # diagnoses from before the period are still available for the comorbidity input
+        diag = recent.full_table("Diagnoser")
+        assert set(diag["CPR_hash"]) <= set(recent.base["CPR_hash"]) and len(diag) > 0
+        profile = profile_dataset(recent, dc_cfg, "recent")
+        assert profile["meta"]["period_months"][0] >= "2029-07"
+        assert profile["cohort"]["funnel"]["in_period"] == len(recent.base)
+
+    def test_small_funnel_counts_are_suppressed(self, dc_cfg):
+        inputs = build_realtime_inputs(syn.make_raw_tables(60, 0, seed=14), dc_cfg,
+                                       metadata=syn.SYNTHETIC_METADATA)
+        inputs.funnel["outside_period"] = 3
+        profile = profile_dataset(inputs, dc_cfg, "x")
+        assert profile["cohort"]["funnel"]["outside_period"] is None
+        assert profile["cohort"]["funnel"]["matched"] == 60
+
+
 class TestHistoricLoader:
     def test_reads_interim_layout(self, dc_cfg, tmp_path, monkeypatch):
         """load_historic consumes what `make data` leaves behind: base_df and

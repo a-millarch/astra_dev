@@ -20,9 +20,15 @@ function that returns a Spark DataFrame in ASTRA column naming::
                "Diagnoser": "<...>"}        # tables left out are reported as absent
     tables = collect_spark_tables(load_as_astra, SOURCES)
     inputs = build_realtime_inputs(tables, cfg, as_of="<extraction time>",
+                                   period="<first month>:<last month>",     # e.g. "2026-01:2026-11"
                                    extra_meta={"spark_timezone": spark.conf.get("spark.sql.session.timeZone")})
     profile = profile_dataset(inputs, cfg, label="realtime")
     write_profile(profile, "<path>/realtime.json", identifiers=inputs.base["CPR_hash"])
+
+``period`` matters when the feed also delivers its patients' past data: an
+earlier trauma admission of the same patient would otherwise enter the cohort.
+The past data itself is kept (diagnoses, height and weight from before the
+admission are read from it); only the admissions are limited to the period.
 
 Neither path writes row-level data anywhere.
 """
@@ -206,6 +212,10 @@ def build_realtime_inputs(tables: Dict[str, pd.DataFrame], cfg: dict, as_of=None
             :func:`collect_spark_tables`.
         as_of: extraction time of the data; closes ongoing admissions.
             Defaults to the latest ADT timestamp.
+        period: ``"YYYY-MM:YYYY-MM"`` range of admission start months to
+            keep. Give it when the feed holds past data of its patients, so
+            that their earlier trauma admissions stay out of the cohort; the
+            number left out is recorded in the funnel as ``outside_period``.
         metadata: ``{table: {"dt_col", "offset"}}``; read from
             ``metadata_path`` when omitted.
         extra_meta: free-form facts recorded in the profile's ``meta``
@@ -215,7 +225,17 @@ def build_realtime_inputs(tables: Dict[str, pd.DataFrame], cfg: dict, as_of=None
     if metadata is None:
         metadata = load_metadata(metadata_path)
     base, funnel = build_realtime_base(tables, cfg, as_of=as_of)
+    n_matched = len(base)
     base = _restrict_period(base, period)
+    if period:
+        funnel["outside_period"] = int(n_matched - len(base))
+        funnel["in_period"] = int(len(base))
+    if len(base):
+        starts = pd.to_datetime(base["start"])
+        logger.info("Cohort: %d admissions starting %s to %s%s", len(base),
+                    starts.min().strftime("%Y-%m"), starts.max().strftime("%Y-%m"),
+                    "" if period else " (no period given: earlier trauma admissions of the "
+                                      "same patients are included if the feed holds past data)")
     windowed, unwindowed, pre_window = window_tables(base, tables, metadata)
 
     full = {}

@@ -16,6 +16,12 @@ Flags, most to least urgent:
 - ``info`` — reported for the record; never needs action by itself.
 - ``ok``.
 
+The two profiles need not cover the same calendar period. When they do not,
+a difference can be a curation difference or a real change over time; the
+comparison cannot tell which. Context profiles help: ``context_latest`` shows
+each item's value in the most recent context profile, so a reader can see
+whether the candidate continues where the reference side ended.
+
 Thresholds are in :data:`DEFAULT_THRESHOLDS` and can be overridden through
 ``data_comparison.thresholds`` in ``configs/defaults.yaml``.
 """
@@ -238,6 +244,20 @@ def _norm_name(s: str) -> str:
     return re.sub(r"[\W_]+", "", str(s).casefold())
 
 
+def period_gap_months(reference: dict, candidate: dict) -> Optional[int]:
+    """Whole months between the two admission periods; 0 when they overlap."""
+    try:
+        r0, r1 = (pd.Period(m, freq="M") for m in reference["meta"]["period_months"])
+        c0, c1 = (pd.Period(m, freq="M") for m in candidate["meta"]["period_months"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    if c0 > r1:
+        return (c0 - r1).n
+    if r0 > c1:
+        return (r0 - c1).n
+    return 0
+
+
 def _vocab_share(entry: Optional[dict], n: int, min_cell: int) -> Optional[float]:
     if entry is None or not n:
         return None
@@ -255,6 +275,12 @@ def _compare_cohort(f: _Findings, ref: dict, cand: dict, th: dict, k: int):
     f.add("info", "cohort", "", "admissions", "n", n_r, n_c, None,
           "admitted {} to {} (reference) and {} to {} (candidate)".format(
               *ref["meta"]["period_months"], *cand["meta"]["period_months"]))
+    gap = period_gap_months(ref, cand)
+    if gap:
+        f.add("info", "cohort", "", "time between the two periods", "months",
+              ref["meta"]["period_months"][1], cand["meta"]["period_months"][0], gap,
+              "the periods do not overlap: every difference below is either a curation "
+              "difference or a real change over time, and this comparison cannot tell which")
     if ref["meta"]["cohort_level"] != cand["meta"]["cohort_level"]:
         f.add("warning", "cohort", "", "cohort definition", "level",
               ref["meta"]["cohort_level"], cand["meta"]["cohort_level"], None,
@@ -276,15 +302,22 @@ def _compare_cohort(f: _Findings, ref: dict, cand: dict, th: dict, k: int):
               s_r, s_c, diff, note)
 
     def monthly(c):
-        counts = [v for v in c["per_month"].values() if v is not None]
+        # The first and last month of a period are usually partial (a feed
+        # that starts or is extracted mid-month), which matters when the
+        # period is only a few months long.
+        months = sorted(c["per_month"])
+        if len(months) >= 3:
+            months = months[1:-1]
+        counts = [c["per_month"][m] for m in months if c["per_month"][m] is not None]
         return float(np.mean(counts)) if counts else None
     m_r, m_c = monthly(rc), monthly(cc)
     flag = _ratio_flag(m_r, m_c, th) if (m_r and m_c) else "info"
     flag = "warning" if flag == "severe" else flag      # a cohort signal, not a model input
     f.add(flag, "cohort", "", "admissions per month", "mean", m_r, m_c,
           None if not (m_r and m_c) else m_c / m_r,
-          "difference column is the ratio; a low ratio suggests trauma calls are missing "
-          "or coded later in the candidate feed")
+          "difference column is the ratio (first and last month of each period left out as "
+          "possibly partial); a low ratio suggests trauma calls are missing or coded later "
+          "in the candidate feed")
 
     for key, label in (("deceased_30d", "30-day mortality (known outcomes)"),
                        ("with_death_date", "has a death date"),
@@ -697,10 +730,15 @@ def compare_profiles(reference: dict, candidate: dict, thresholds: Optional[dict
         context: further profiles of the *reference* kind (for example one
             per historic year). A flagged difference no larger than the
             largest reference-vs-context difference becomes ``within_range``.
+            The most recent one (by admission period) also fills
+            ``context_latest``.
 
     Returns:
-        DataFrame with columns :data:`COLUMNS` plus ``context_max`` when
-        ``context`` is given, sorted from most to least urgent.
+        DataFrame with columns :data:`COLUMNS`, sorted from most to least
+        urgent. With ``context`` it also has ``context_max`` (largest
+        reference-vs-context difference) and ``context_latest`` (the item's
+        value in the most recent context profile, to be read beside the
+        ``candidate`` column).
     """
     for side, prof in (("reference", reference), ("candidate", candidate)):
         if prof.get("schema_version") != 1:
@@ -713,9 +751,13 @@ def compare_profiles(reference: dict, candidate: dict, thresholds: Optional[dict
 
     key_cols = ["section", "table", "item", "metric"]
     ctx_max: Dict[tuple, float] = {}
+    ctx_latest: Dict[tuple, object] = {}
+    latest = max(context, key=lambda p: str((p["meta"].get("period_months") or [""])[-1]))
     for ctx in context:
         other = _compare_once(reference, ctx, th)
         for row in other.itertuples(index=False):
+            if ctx is latest:
+                ctx_latest[(row.section, row.table, row.item, row.metric)] = row.candidate
             diff = row.difference
             if isinstance(diff, (int, float)) and diff is not None and np.isfinite(diff):
                 key = (row.section, row.table, row.item, row.metric)
@@ -737,6 +779,18 @@ def compare_profiles(reference: dict, candidate: dict, thresholds: Optional[dict
                 flag = "within_range"
         flags.append(flag)
     findings["context_max"] = values
+    findings["context_latest"] = pd.Series(
+        [ctx_latest.get(tuple(getattr(row, c) for c in key_cols))
+         for row in findings.itertuples(index=False)], index=findings.index, dtype=object)
+    described = pd.DataFrame([{
+        "flag": "info", "section": "cohort", "table": "", "item": "context profiles",
+        "metric": "n", "reference": None, "candidate": len(context), "difference": None,
+        "note": "context_latest holds the values of '{}' (admitted {} to {})".format(
+            latest["meta"]["label"], *latest["meta"]["period_months"]),
+        "summary_path": None, "context_max": None, "context_latest": None}],
+        columns=findings.columns).astype(object)
+    findings = pd.concat([findings.astype(object), described], ignore_index=True)
+    flags.append("info")
     findings["flag"] = pd.Categorical(flags, categories=FLAG_ORDER, ordered=True)
     findings = findings.sort_values(["flag"] + key_cols, kind="stable")
     findings["flag"] = findings["flag"].astype(str)
